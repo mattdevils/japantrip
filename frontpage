@@ -1,20 +1,26 @@
-import React, { useMemo, useState, useEffect } from "react";
+import React, { useMemo, useState, useEffect, useRef } from "react";
 
 /**
  * Japan Trip — Drag-and-Drop Planner (Canvas)
- * Add persistence + controls:
- *  - Auto-save to localStorage whenever layout/locked/filter change
- *  - Save (manual), Export JSON, Reset saved data
- * Keep:
+ *
+ * Clean build: **LOCAL ONLY** (no AI, no Supabase)
+ *  - Auto-load on open; Auto-save on any edit (layout/locked/filter/custom)
+ *  - Buttons: Save • Export • Import • Reset (left header)
  *  - Priorities: 1–3 only
  *  - Auto-expanding cells
- *  - Red event guardrail (date + time-of-day)
- *  - Lock toggle blocks drag/drop/remove
- *  - Red/blue chips with JST date/time, tooltips, Map/Site links
+ *  - Guardrail for red (fixed) events: exact date + time-of-day only
+ *  - Lock toggle blocks drag/drop/remove (links still click)
+ *  - Chips with Map/Site/IG mini-buttons
+ *
+ * You can paste JSON or use the simple form to add items. Restaurants render as green chips.
  */
 
+const PRIORITIES = [1, 2, 3];
+const STORAGE_KEY = "jp_planner_v1";
+const CUSTOM_STORE_KEY = "jp_planner_custom_v1"; // local custom catalog
+
 // -------------------------------
-// Data (row labels must remain stable)
+// Static rows (keep labels stable)
 // -------------------------------
 const rows = [
   "Sat Nov 8 Evening (Tokyo)",
@@ -44,35 +50,33 @@ const rows = [
   "Sun Nov 16 Evening (Nagoya)",
 ];
 
-// Helper: parse row → {dateKey:"Nov 8, 2025", timeOfDay:"Evening"}
+// Row parsers (for guardrail)
 function parseRowLabel(row) {
   const parts = row.split(" ");
   const month = parts[1];
   const day = parts[2];
-  const timeOfDay = parts.slice(3).join(" ").split(" (")[0];
+  const timeOfDay = parts.slice(3).join(" ").split(" (")[0]; // Morning/Afternoon/Evening
   return { dateKey: `${month} ${day}, 2025`, timeOfDay };
 }
-// Helper: normalize event date "Sat Nov 8, 2025" → "Nov 8, 2025"
 function normalizeEventDate(dateJST) {
-  const tokens = dateJST.split(" ");
-  if (tokens.length >= 4 && tokens[0].length <= 3) {
-    const month = tokens[1];
-    const day = tokens[2].replace(",", "");
-    const year = tokens[3];
+  // "Sat Nov 8, 2025" -> "Nov 8, 2025"
+  const t = dateJST.split(" ");
+  if (t.length >= 4 && t[0].length <= 3) {
+    const month = t[1];
+    const day = t[2].replace(",", "");
+    const year = t[3];
     return `${month} ${day}, ${year}`;
   }
   return dateJST;
 }
 
-// ---- Persistence (localStorage) ----
-const STORAGE_KEY = "jp_planner_v1";
+// Local storage helpers
 function loadSavedState() {
   try {
     const raw = localStorage.getItem(STORAGE_KEY);
     if (!raw) return null;
     const parsed = JSON.parse(raw);
-    if (!parsed || typeof parsed !== "object") return null;
-    return parsed;
+    return parsed && typeof parsed === "object" ? parsed : null;
   } catch {
     return null;
   }
@@ -86,50 +90,88 @@ function saveState(data) {
   }
 }
 
-// -------------------------------
-// Component
-// -------------------------------
+function loadCustom() {
+  try {
+    const raw = localStorage.getItem(CUSTOM_STORE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+function saveCustom(arr) {
+  localStorage.setItem(CUSTOM_STORE_KEY, JSON.stringify(arr));
+}
+
+function nextCustomId() {
+  return Number(`9${Date.now()}`); // large id namespace to avoid collision
+}
+
 export default function Planner() {
-  // Event catalog
-  const catalog = useMemo(
+  // -------------------------------
+  // Catalog (built-ins)
+  // -------------------------------
+  const baseCatalog = useMemo(
     () => [
       // TOKYO (blue)
-      { id: 1,  name: "Tokyo Tower City Light Fantasia", city: "Tokyo",  flexible: true,  timeJST: "17:30–22:50", mapsUrl: "https://maps.google.com/?q=Tokyo+Tower", siteUrl: "https://www.tokyotower.co.jp/" , note:"Illumination" },
-      { id: 3,  name: "Sensō-ji & Asakusa Stroll",       city: "Tokyo", flexible: true,  mapsUrl: "https://maps.google.com/?q=Senso-ji+Temple" },
-      { id: 4,  name: "Shinjuku Night (Omoide/Golden Gai)", city: "Tokyo", flexible: true, mapsUrl: "https://maps.google.com/?q=Golden+Gai" },
-      { id: 5,  name: "Meiji Jingu & Yoyogi Park",        city: "Tokyo", flexible: true,  mapsUrl: "https://maps.google.com/?q=Meiji+Jingu" },
+      { id: 1, name: "Tokyo Tower City Light Fantasia", city: "Tokyo", flexible: true, timeJST: "17:30–22:50", mapsUrl: "https://maps.google.com/?q=Tokyo+Tower", siteUrl: "https://www.tokyotower.co.jp/" },
+      { id: 3, name: "Sensō-ji & Asakusa Stroll", city: "Tokyo", flexible: true, mapsUrl: "https://maps.google.com/?q=Senso-ji+Temple" },
+      { id: 4, name: "Shinjuku Night (Omoide/Golden Gai)", city: "Tokyo", flexible: true, mapsUrl: "https://maps.google.com/?q=Golden+Gai" },
+      { id: 5, name: "Meiji Jingu & Yoyogi Park", city: "Tokyo", flexible: true, mapsUrl: "https://maps.google.com/?q=Meiji+Jingu" },
 
       // TOKYO (red/fixed)
-      { id: 2,  name: "Travis Scott — Belluna Dome", city: "Tokyo", flexible: false, dateJST: "Sat Nov 8, 2025", allowedTimes: ["Evening"], timeJST: "~17:00 (JST)", mapsUrl: "https://maps.google.com/?q=Belluna+Dome", siteUrl: "https://www.seibulions.jp/stadium/bellunadome/" },
-      { id: 6,  name: "aespa — Yoyogi Gym (Day 1)",  city: "Tokyo", flexible: false, dateJST: "Sat Nov 8, 2025", allowedTimes: ["Evening"], timeJST: "~18:00 (JST)", mapsUrl: "https://maps.google.com/?q=Yoyogi+National+Gymnasium", siteUrl: "https://www.jpnsport.go.jp/yoyogi/" },
-      { id: 7,  name: "aespa — Yoyogi Gym (Day 2)",  city: "Tokyo", flexible: false, dateJST: "Sun Nov 9, 2025", allowedTimes: ["Afternoon","Evening"], timeJST: "~16:00 (JST)", mapsUrl: "https://maps.google.com/?q=Yoyogi+National+Gymnasium", siteUrl: "https://www.jpnsport.go.jp/yoyogi/" },
-      { id: 8,  name: "NIGHTMARE — Nippon Budokan",  city: "Tokyo", flexible: false, dateJST: "Sun Nov 9, 2025", allowedTimes: ["Evening"], timeJST: "17:00 (JST)", mapsUrl: "https://maps.google.com/?q=Nippon+Budokan", siteUrl: "https://www.nipponbudokan.or.jp/" },
-      { id: 9,  name: "Red Bull BC One World Final", city: "Tokyo", flexible: false, dateJST: "Sun Nov 9, 2025", allowedTimes: ["Evening"], timeJST: "17:00–21:30 (JST)", mapsUrl: "https://maps.google.com/?q=Ryogoku+Kokugikan", siteUrl: "https://www.redbull.com/" },
+      { id: 2, name: "Travis Scott — Belluna Dome", city: "Tokyo", flexible: false, dateJST: "Sat Nov 8, 2025", allowedTimes: ["Evening"], timeJST: "~17:00 (JST)", mapsUrl: "https://maps.google.com/?q=Belluna+Dome", siteUrl: "https://www.seibulions.jp/stadium/bellunadome/" },
+      { id: 6, name: "aespa — Yoyogi Gym (Day 1)", city: "Tokyo", flexible: false, dateJST: "Sat Nov 8, 2025", allowedTimes: ["Evening"], timeJST: "~18:00 (JST)", mapsUrl: "https://maps.google.com/?q=Yoyogi+National+Gymnasium", siteUrl: "https://www.jpnsport.go.jp/yoyogi/" },
+      { id: 7, name: "aespa — Yoyogi Gym (Day 2)", city: "Tokyo", flexible: false, dateJST: "Sun Nov 9, 2025", allowedTimes: ["Afternoon","Evening"], timeJST: "~16:00 (JST)", mapsUrl: "https://maps.google.com/?q=Yoyogi+National+Gymnasium", siteUrl: "https://www.jpnsport.go.jp/yoyogi/" },
+      { id: 8, name: "NIGHTMARE — Nippon Budokan", city: "Tokyo", flexible: false, dateJST: "Sun Nov 9, 2025", allowedTimes: ["Evening"], timeJST: "17:00 (JST)", mapsUrl: "https://maps.google.com/?q=Nippon+Budokan", siteUrl: "https://www.nipponbudokan.or.jp/" },
+      { id: 9, name: "Red Bull BC One World Final", city: "Tokyo", flexible: false, dateJST: "Sun Nov 9, 2025", allowedTimes: ["Evening"], timeJST: "17:00–21:30 (JST)", mapsUrl: "https://maps.google.com/?q=Ryogoku+Kokugikan", siteUrl: "https://www.redbull.com/" },
 
       // KYOTO (blue)
-      { id: 20, name: "Arashiyama Bamboo Grove Walk",    city: "Kyoto", flexible: true,  mapsUrl: "https://maps.google.com/?q=Arashiyama+Bamboo+Grove" },
-      { id: 21, name: "Kinkaku-ji (Golden Pavilion)",    city: "Kyoto", flexible: true,  mapsUrl: "https://maps.google.com/?q=Kinkaku-ji" },
-      { id: 22, name: "Nishiki Market Food Crawl",       city: "Kyoto", flexible: true,  mapsUrl: "https://maps.google.com/?q=Nishiki+Market" },
-      { id: 23, name: "Fushimi Sake Tasting (breweries)",city: "Kyoto", flexible: true,  mapsUrl: "https://maps.google.com/?q=Fushimi+Sake+District" },
+      { id: 20, name: "Arashiyama Bamboo Grove Walk", city: "Kyoto", flexible: true, mapsUrl: "https://maps.google.com/?q=Arashiyama+Bamboo+Grove" },
+      { id: 21, name: "Kinkaku-ji (Golden Pavilion)", city: "Kyoto", flexible: true, mapsUrl: "https://maps.google.com/?q=Kinkaku-ji" },
+      { id: 22, name: "Nishiki Market Food Crawl", city: "Kyoto", flexible: true, mapsUrl: "https://maps.google.com/?q=Nishiki+Market" },
+      { id: 23, name: "Fushimi Sake Tasting (breweries)", city: "Kyoto", flexible: true, mapsUrl: "https://maps.google.com/?q=Fushimi+Sake+District" },
       { id: 24, name: "Temple Illuminations (Kiyomizu/Eikan-dō)", city: "Kyoto", flexible: true, timeJST: "~17:30–21:00 (JST)", mapsUrl: "https://maps.google.com/?q=Kiyomizu-dera" },
 
       // KYOTO (red/fixed)
-      { id: 25, name: "Arashiyama Momiji Festival",  city: "Kyoto", flexible: false, dateJST: "Mon Nov 10, 2025", allowedTimes: ["Late morning","Morning","Afternoon"], timeJST: "Late morning–afternoon (JST)", mapsUrl: "https://maps.google.com/?q=Togetsukyo+Bridge" },
-      { id: 26, name: "Gion Odori (final day)",      city: "Kyoto", flexible: false, dateJST: "Mon Nov 10, 2025", allowedTimes: ["Afternoon","Evening"], timeJST: "Afternoon/Evening (JST)", mapsUrl: "https://maps.google.com/?q=Gion+Higashi+Kaburenjo" },
-      { id: 27, name: "Kotobuki-kai (Kamishichiken)",city: "Kyoto", flexible: false, dateJST: "Thu Nov 13, 2025", allowedTimes: ["Afternoon"], timeJST: "Afternoon (JST)", mapsUrl: "https://maps.google.com/?q=Kamishichiken+Kaburenjo" },
+      { id: 25, name: "Arashiyama Momiji Festival", city: "Kyoto", flexible: false, dateJST: "Mon Nov 10, 2025", allowedTimes: ["Morning","Afternoon"], timeJST: "Morning–Afternoon (JST)", mapsUrl: "https://maps.google.com/?q=Togetsukyo+Bridge" },
+      { id: 26, name: "Gion Odori (final day)", city: "Kyoto", flexible: false, dateJST: "Mon Nov 10, 2025", allowedTimes: ["Afternoon","Evening"], timeJST: "Afternoon/Evening (JST)", mapsUrl: "https://maps.google.com/?q=Gion+Higashi+Kaburenjo" },
+      { id: 27, name: "Kotobuki-kai (Kamishichiken)", city: "Kyoto", flexible: false, dateJST: "Thu Nov 13, 2025", allowedTimes: ["Afternoon"], timeJST: "Afternoon (JST)", mapsUrl: "https://maps.google.com/?q=Kamishichiken+Kaburenjo" },
 
       // NARA (blue)
-      { id: 30, name: "Nara — Tōdai-ji & Deer Park", city: "Nara",  flexible: true,  mapsUrl: "https://maps.google.com/?q=Todai-ji" },
+      { id: 30, name: "Nara — Tōdai-ji & Deer Park", city: "Nara", flexible: true, mapsUrl: "https://maps.google.com/?q=Todai-ji" },
 
       // NAGOYA (blue)
       { id: 40, name: "Nagoya Castle + Hommaru Gardens", city: "Nagoya", flexible: true, mapsUrl: "https://maps.google.com/?q=Nagoya+Castle" },
       { id: 41, name: "Osu Shopping District (street food)", city: "Nagoya", flexible: true, mapsUrl: "https://maps.google.com/?q=Osu+Shopping+District" },
-      { id: 42, name: "Atsuta Shrine",                  city: "Nagoya", flexible: true, mapsUrl: "https://maps.google.com/?q=Atsuta+Shrine" },
+      { id: 42, name: "Atsuta Shrine", city: "Nagoya", flexible: true, mapsUrl: "https://maps.google.com/?q=Atsuta+Shrine" },
 
       // OSAKA (blue + red)
-      { id: 50, name: "Osaka Midosuji Illumination",    city: "Osaka", flexible: true,  mapsUrl: "https://maps.google.com/?q=Midosuji+Illumination" },
+      { id: 50, name: "Osaka Midosuji Illumination", city: "Osaka", flexible: true, mapsUrl: "https://maps.google.com/?q=Midosuji+Illumination" },
       { id: 51, name: "Mrs. GREEN APPLE — Kyocera Dome", city: "Osaka", flexible: false, dateJST: "Sat Nov 15, 2025", allowedTimes: ["Evening"], timeJST: "18:00 (JST)", mapsUrl: "https://maps.google.com/?q=Kyocera+Dome+Osaka", siteUrl: "https://www.kyoceradome-osaka.jp/" },
-      { id: 52, name: "UVERworld — Osaka-jō Hall",       city: "Osaka", flexible: false, dateJST: "Sat Nov 15, 2025", allowedTimes: ["Evening"], timeJST: "17:00 (JST)", mapsUrl: "https://maps.google.com/?q=Osaka-j%C5%8D+Hall", siteUrl: "https://osaka-johall.com/" },
+      { id: 52, name: "UVERworld — Osaka-jō Hall", city: "Osaka", flexible: false, dateJST: "Sat Nov 15, 2025", allowedTimes: ["Evening"], timeJST: "17:00 (JST)", mapsUrl: "https://maps.google.com/?q=Osaka-j%C5%8D+Hall", siteUrl: "https://osaka-johall.com/" },
+
+      // NEW BLUE FLEXIBLE ACTIVITIES (requested earlier)
+      { id: 200, name: "teamLab Planets Tokyo", city: "Tokyo", flexible: true, mapsUrl: "https://maps.google.com/?q=teamLab+Planets+Tokyo", siteUrl: "", notes: "Immersive digital art (Toyosu)" },
+      { id: 201, name: "Tokyo DisneySea", city: "Tokyo", flexible: true, mapsUrl: "https://maps.google.com/?q=Tokyo+DisneySea", siteUrl: "", notes: "Theme park; flexible day pick" },
+      { id: 202, name: "Shibuya Crossing", city: "Tokyo", flexible: true, mapsUrl: "https://maps.google.com/?q=Shibuya+Crossing", siteUrl: "", notes: "Scramble + photo ops" },
+      { id: 203, name: "Akihabara Arcades", city: "Tokyo", flexible: true, mapsUrl: "https://maps.google.com/?q=Akihabara+arcade", siteUrl: "", notes: "Games, retro shops" },
+      { id: 204, name: "Odaiba Gundam (DiverCity)", city: "Tokyo", flexible: true, mapsUrl: "https://maps.google.com/?q=DiverCity+Tokyo+Gundam", siteUrl: "", notes: "Life-size Gundam + bay walk" },
+      { id: 205, name: "Meiji Shrine", city: "Tokyo", flexible: true, mapsUrl: "https://maps.google.com/?q=Meiji+Jingu", siteUrl: "", notes: "Forest path near Harajuku" },
+      { id: 206, name: "Tokyo Skytree", city: "Tokyo", flexible: true, mapsUrl: "https://maps.google.com/?q=Tokyo+Skytree", siteUrl: "", notes: "Observation tower views" },
+      { id: 207, name: "Shinjuku Gyoen National Garden", city: "Tokyo", flexible: true, mapsUrl: "https://maps.google.com/?q=Shinjuku+Gyoen+National+Garden", siteUrl: "", notes: "Calm garden loop" },
+      { id: 208, name: "Tsukiji Outer Market", city: "Tokyo", flexible: true, mapsUrl: "https://maps.google.com/?q=Tsukiji+Outer+Market", siteUrl: "", notes: "Street food + kitchenware" },
+      { id: 210, name: "Fushimi Inari Taisha", city: "Kyoto", flexible: true, mapsUrl: "https://maps.google.com/?q=Fushimi+Inari+Taisha", siteUrl: "", notes: "Torii gate hike (go early/late)" },
+      { id: 211, name: "Philosopher's Path", city: "Kyoto", flexible: true, mapsUrl: "https://maps.google.com/?q=Philosopher%27s+Path+Kyoto", siteUrl: "", notes: "Canal walk + cafes" },
+      { id: 212, name: "Kiyomizu-dera", city: "Kyoto", flexible: true, mapsUrl: "https://maps.google.com/?q=Kiyomizu-dera", siteUrl: "", notes: "Temple with hillside views" },
+      { id: 215, name: "Nara Deer Park", city: "Nara", flexible: true, mapsUrl: "https://maps.google.com/?q=Nara+Park", siteUrl: "", notes: "Deer crackers; bowing deer" },
+      { id: 216, name: "Tōdai-ji Great Buddha (Daibutsu)", city: "Nara", flexible: true, mapsUrl: "https://maps.google.com/?q=Todai-ji+Temple", siteUrl: "", notes: "Great Buddha hall" },
+      { id: 220, name: "SCMaglev & Railway Park", city: "Nagoya", flexible: true, mapsUrl: "https://maps.google.com/?q=SCMaglev+and+Railway+Park", siteUrl: "", notes: "Trains + simulators" },
+      { id: 221, name: "Shibuya Sky (Observation Deck)", city: "Tokyo", flexible: true, mapsUrl: "https://maps.google.com/?q=Shibuya+Sky", siteUrl: "", notes: "Open-air rooftop observatory" },
+
+      // Restaurant (green)
+      { id: 902001, name: "Ramen Jazzy Beats (Nakameguro)", city: "Tokyo", kind: "restaurant", flexible: true, mapsUrl: "https://maps.app.goo.gl/gPdJuwediKV7ZD786", siteUrl: "https://www.instagram.com/ramen_jazzybeats/", instagramUrl: "https://www.instagram.com/reel/DNcv-ZfyUIq/", notes: "Cashless only; tends to be quieter at night. Signature: Tokujō Shoyu Ramen with wonton + ajitama. Also mazesoba and shio ramen. Counter seating with open kitchen. Address: Kamimeguro 3-5-25 (Nakameguro Kōkashita 59). ~7 min by train from Shibuya → Nakameguro Station." },
     ],
     []
   );
@@ -137,92 +179,88 @@ export default function Planner() {
   // -------------------------------
   // State
   // -------------------------------
-  const PRIORITIES = [1, 2, 3]; // three columns only
   const [filter, setFilter] = useState(null);
   const [locked, setLocked] = useState(false);
-
-  // layout: { `${rowIndex}-${priority}` : Array<eventId> }
   const [layout, setLayout] = useState(() => {
     const obj = {};
     rows.forEach((_, r) => PRIORITIES.forEach((p) => (obj[`${r}-${p}`] = [])));
     return obj;
   });
+  const [custom, setCustom] = useState(loadCustom()); // custom catalog entries
 
-  // ---- Load saved plan on mount ----
+  // Import ref (hidden file input)
+  const importRef = useRef(null);
+
+  // Load saved on mount
   useEffect(() => {
     const saved = loadSavedState();
     if (saved) {
       if (saved.layout) setLayout(saved.layout);
       if (typeof saved.locked === "boolean") setLocked(saved.locked);
       if (saved.filter === null || typeof saved.filter === "string") setFilter(saved.filter);
+      if (Array.isArray(saved.custom)) setCustom(saved.custom);
     }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // ---- Auto-save whenever layout/locked/filter change ----
+  // Auto-save locally on change
   useEffect(() => {
-    saveState({ layout, locked, filter });
-  }, [layout, locked, filter]);
+    saveState({ layout, locked, filter, custom });
+    saveCustom(custom);
+  }, [layout, locked, filter, custom]);
 
-  // Which fixed events are already scheduled (to hide from pool)
+  // Build full catalog (base + custom)
+  const fullCatalog = useMemo(() => {
+    return [...baseCatalog, ...custom];
+  }, [baseCatalog, custom]);
+
+  // Hide from pool if fixed event already scheduled
   const scheduledFixedIds = useMemo(() => {
     const set = new Set();
     Object.values(layout).forEach((arr) => {
       arr.forEach((id) => {
-        const ev = catalog.find((c) => c.id === id);
-        if (ev && !ev.flexible) set.add(ev.id);
+        const ev = fullCatalog.find((c) => c.id === id);
+        if (ev && ev.flexible === false) set.add(ev.id);
       });
     });
     return set;
-  }, [layout, catalog]);
+  }, [layout, fullCatalog]);
 
-  // Pool with city filter + hide scheduled fixed
   const pool = useMemo(() => {
-    const base = filter ? catalog.filter((e) => e.city === filter) : catalog;
+    const base = filter ? fullCatalog.filter((e) => e.city === filter) : fullCatalog;
     return base.filter((e) => e.flexible || !scheduledFixedIds.has(e.id));
-  }, [catalog, filter, scheduledFixedIds]);
+  }, [fullCatalog, filter, scheduledFixedIds]);
 
-  // -------------------------------
-  // Validation (red events can only drop in matching date/time)
-  // -------------------------------
+  // Guardrail for fixed events
   function canDropEventIntoRow(ev, rowLabel) {
-    if (!ev || ev.flexible) return true; // blue ok everywhere
+    if (!ev || ev.flexible) return true;
     if (!ev.dateJST || !ev.allowedTimes) return false;
-
     const { dateKey, timeOfDay } = parseRowLabel(rowLabel);
     const evDateKey = normalizeEventDate(ev.dateJST);
     return evDateKey === dateKey && ev.allowedTimes.includes(timeOfDay);
   }
 
-  // -------------------------------
   // Handlers
-  // -------------------------------
   function onDrop(rowIndex, priority, dataJSON) {
-    if (locked) return; // ignore when locked
+    if (locked) return;
     try {
       const data = JSON.parse(dataJSON);
       const rowLabel = rows[rowIndex];
-
-      // enforce red guardrail
-      const ok = canDropEventIntoRow(data, rowLabel);
-      if (!ok) {
+      if (!canDropEventIntoRow(data, rowLabel)) {
         window.alert(
           `That event can only be placed on ${data.dateJST} in the ${Array.isArray(data.allowedTimes) ? data.allowedTimes.join(" / ") : "correct"} slot (JST).`
         );
         return;
       }
-
       setLayout((prev) => {
         const key = `${rowIndex}-${priority}`;
         const next = { ...prev };
         next[key] = [...next[key], data.id];
         return next;
       });
-    } catch (_) {}
+    } catch {}
   }
-
   function onRemove(rowIndex, priority, idx) {
-    if (locked) return; // ignore when locked
+    if (locked) return;
     const key = `${rowIndex}-${priority}`;
     setLayout((prev) => {
       const next = { ...prev };
@@ -231,18 +269,28 @@ export default function Planner() {
     });
   }
 
-  // -------------------------------
+  // Chip color logic
+  function chipClasses(ev, isCell = false) {
+    const base = isCell ? "px-2 py-1 rounded mb-1 text-white flex items-center gap-2 shadow" : "px-3 py-2 rounded cursor-grab text-white flex items-center gap-2 shadow";
+    const green = isCell ? "bg-green-600" : "bg-green-500";
+    const blue = isCell ? "bg-blue-600" : "bg-blue-500";
+    const red = isCell ? "bg-red-600" : "bg-red-500";
+    const color = ev.kind === "restaurant" ? green : (ev.flexible ? blue : red);
+    return `${base} ${color} ${locked ? (isCell ? "opacity-70" : "opacity-60 cursor-not-allowed") : ""}`;
+  }
+
   // UI helpers
-  // -------------------------------
   function hoverText(ev) {
     if (!ev) return "";
     const parts = [ev.name];
+    if (ev.kind === "restaurant") parts.push("Restaurant");
     if (!ev.flexible && (ev.dateJST || ev.timeJST)) {
       const when = [ev.dateJST, ev.timeJST].filter(Boolean).join(" · ");
       parts.push(when);
     } else if (ev.timeJST) {
       parts.push(ev.timeJST);
     }
+    if (ev.notes) parts.push(ev.notes);
     return parts.join(" — ");
   }
 
@@ -250,97 +298,50 @@ export default function Planner() {
     <div
       key={ev.id}
       title={hoverText(ev)}
-      className={`px-3 py-2 rounded cursor-grab text-white flex items-center gap-2 shadow ${
-        ev.flexible ? "bg-blue-500" : "bg-red-500"
-      } ${locked ? "opacity-60 cursor-not-allowed" : ""}`}
+      className={chipClasses(ev, false)}
       draggable={!locked}
-      onDragStart={(e) =>
-        e.dataTransfer.setData("application/json", JSON.stringify(ev))
-      }
+      onDragStart={(e) => e.dataTransfer.setData("application/json", JSON.stringify(ev))}
     >
-      {!ev.flexible && (
+      {!ev.flexible && ev.kind !== "restaurant" && (
         <span className="text-[10px] uppercase tracking-wide bg-white/20 px-1.5 py-0.5 rounded">fixed</span>
       )}
+      {ev.kind === "restaurant" && (
+        <span className="text-[10px] uppercase tracking-wide bg-white/20 px-1.5 py-0.5 rounded">food</span>
+      )}
       <span className="font-medium truncate">{ev.name}</span>
-      {!ev.flexible && ev.dateJST && (
-        <span className="ml-1 text-[11px] bg-black/20 px-1.5 py-0.5 rounded">{ev.dateJST}</span>
-      )}
-      {!ev.flexible && ev.timeJST && (
-        <span className="ml-1 text-[11px] bg-black/20 px-1.5 py-0.5 rounded">{ev.timeJST}</span>
-      )}
+      {!ev.flexible && ev.dateJST && <span className="ml-1 text-[11px] bg-black/20 px-1.5 py-0.5 rounded">{ev.dateJST}</span>}
+      {!ev.flexible && ev.timeJST && <span className="ml-1 text-[11px] bg-black/20 px-1.5 py-0.5 rounded">{ev.timeJST}</span>}
       <div className="ml-auto flex items-center gap-1">
         {ev.mapsUrl && (
-          <a
-            href={ev.mapsUrl}
-            target="_blank"
-            rel="noreferrer"
-            className="text-xs bg-black/25 hover:bg-black/40 rounded px-1.5 py-0.5"
-            onMouseDown={(e) => e.stopPropagation()}
-          >
-            Map
-          </a>
+          <a href={ev.mapsUrl} target="_blank" rel="noreferrer" className="text-xs bg-black/25 hover:bg-black/40 rounded px-1.5 py-0.5" onMouseDown={(e) => e.stopPropagation()}>Map</a>
         )}
         {ev.siteUrl && (
-          <a
-            href={ev.siteUrl}
-            target="_blank"
-            rel="noreferrer"
-            className="text-xs bg-black/25 hover:bg-black/40 rounded px-1.5 py-0.5"
-            onMouseDown={(e) => e.stopPropagation()}
-          >
-            Site
-          </a>
+          <a href={ev.siteUrl} target="_blank" rel="noreferrer" className="text-xs bg-black/25 hover:bg-black/40 rounded px-1.5 py-0.5" onMouseDown={(e) => e.stopPropagation()}>Site</a>
+        )}
+        {ev.instagramUrl && (
+          <a href={ev.instagramUrl} target="_blank" rel="noreferrer" className="text-xs bg-black/25 hover:bg-black/40 rounded px-1.5 py-0.5" onMouseDown={(e) => e.stopPropagation()}>IG</a>
         )}
       </div>
     </div>
   );
 
   const CellItem = ({ ev, onRemove }) => (
-    <div
-      className={`px-2 py-1 rounded mb-1 text-white flex items-center gap-2 shadow ${
-        ev.flexible ? "bg-blue-600" : "bg-red-600"
-      } ${locked ? "opacity-70" : ""}`}
-      title={hoverText(ev)}
-    >
-      {!ev.flexible && (
+    <div className={chipClasses(ev, true)} title={hoverText(ev)}>
+      {!ev.flexible && ev.kind !== "restaurant" && (
         <span className="text-[9px] uppercase tracking-wide bg-white/20 px-1 py-0.5 rounded">fixed</span>
       )}
+      {ev.kind === "restaurant" && (
+        <span className="text-[9px] uppercase tracking-wide bg-white/20 px-1 py-0.5 rounded">food</span>
+      )}
       <span className="truncate">{ev.name}</span>
-      {!ev.flexible && ev.dateJST && (
-        <span className="text-[11px] bg-black/20 px-1 py-0.5 rounded">{ev.dateJST}</span>
-      )}
-      {!ev.flexible && ev.timeJST && (
-        <span className="text-[11px] bg-black/20 px-1 py-0.5 rounded">{ev.timeJST}</span>
-      )}
+      {!ev.flexible && ev.dateJST && <span className="text-[11px] bg-black/20 px-1 py-0.5 rounded">{ev.dateJST}</span>}
+      {!ev.flexible && ev.timeJST && <span className="text-[11px] bg-black/20 px-1 py-0.5 rounded">{ev.timeJST}</span>}
       <div className="ml-auto flex items-center gap-1">
-        {ev.mapsUrl && (
-          <a
-            href={ev.mapsUrl}
-            target="_blank"
-            rel="noreferrer"
-            className="text-[11px] bg-black/25 hover:bg-black/40 rounded px-1"
-          >
-            Map
-          </a>
-        )}
-        {ev.siteUrl && (
-          <a
-            href={ev.siteUrl}
-            target="_blank"
-            rel="noreferrer"
-            className="text-[11px] bg-black/25 hover:bg-black/40 rounded px-1"
-          >
-            Site
-          </a>
-        )}
+        {ev.mapsUrl && <a href={ev.mapsUrl} target="_blank" rel="noreferrer" className="text-[11px] bg-black/25 hover:bg-black/40 rounded px-1">Map</a>}
+        {ev.siteUrl && <a href={ev.siteUrl} target="_blank" rel="noreferrer" className="text-[11px] bg-black/25 hover:bg-black/40 rounded px-1">Site</a>}
+        {ev.instagramUrl && <a href={ev.instagramUrl} target="_blank" rel="noreferrer" className="text-[11px] bg-black/25 hover:bg-black/40 rounded px-1">IG</a>}
         {!locked && (
-          <button
-            className="text-[11px] bg-black/25 hover:bg-black/40 rounded px-1"
-            onClick={onRemove}
-            title="Remove"
-          >
-            ✕
-          </button>
+          <button className="text-[11px] bg-black/25 hover:bg-black/40 rounded px-1" onClick={onRemove} title="Remove">✕</button>
         )}
       </div>
     </div>
@@ -354,17 +355,9 @@ export default function Planner() {
       if (!raw) return;
       onDrop(raw);
     };
-
     return (
-      <td
-        className={`border border-slate-700 p-2 align-top ${locked ? "bg-slate-900/40" : ""}`}
-        style={{ minHeight: 130, verticalAlign: "top" }}
-        onDragOver={(e) => !locked && e.preventDefault()}
-        onDrop={handleDrop}
-      >
-        {items.length === 0 && (
-          <div className="text-xs text-slate-400">{locked ? "Locked" : "Drop here"}</div>
-        )}
+      <td className={`border border-slate-700 p-2 align-top ${locked ? "bg-slate-900/40" : ""}`} style={{ minHeight: 130, verticalAlign: "top" }} onDragOver={(e) => !locked && e.preventDefault()} onDrop={handleDrop}>
+        {items.length === 0 && <div className="text-xs text-slate-400">{locked ? "Locked" : "Drop here"}</div>}
         {items.map((ev, i) => (
           <CellItem key={`${ev.id}-${i}`} ev={ev} onRemove={() => onRemove(i)} />
         ))}
@@ -373,120 +366,210 @@ export default function Planner() {
   }
 
   // -------------------------------
+  // Custom Items helpers (manual path)
+  // -------------------------------
+  function toCatalogItem(partial) {
+    const id = nextCustomId();
+    const city = partial.city || "Tokyo";
+    const kind = partial.kind || (partial.type === "restaurant" ? "restaurant" : (partial.flexible === false ? "fixed" : "activity"));
+    const flexible = kind === "fixed" ? false : true;
+    return {
+      id,
+      name: partial.name || partial.title || "Untitled",
+      city,
+      kind,
+      flexible,
+      dateJST: partial.dateJST || null,
+      allowedTimes: partial.allowedTimes || (partial.allowed_times || []),
+      timeJST: partial.timeJST || partial.time || null,
+      mapsUrl: partial.mapsUrl || partial.map_url || "",
+      siteUrl: partial.siteUrl || partial.website_url || "",
+      instagramUrl: partial.instagramUrl || partial.instagram_url || partial.ig || "",
+      notes: partial.notes || "",
+    };
+  }
+
+  // -------------------------------
+  // Custom Items Panel (manual path)
+  // -------------------------------
+  const [draftJson, setDraftJson] = useState("");
+  const [form, setForm] = useState({
+    name: "",
+    city: "Tokyo",
+    kind: "activity", // activity | restaurant | fixed
+    dateJST: "",
+    allowedTimes: [],
+    timeJST: "",
+    mapsUrl: "",
+    siteUrl: "",
+    instagramUrl: "",
+    notes: "",
+  });
+
+  function addFromJson() {
+    try {
+      const parsed = JSON.parse(draftJson);
+      const items = Array.isArray(parsed) ? parsed : [parsed];
+      const toAdd = items.map(toCatalogItem);
+      setCustom((prev) => [...prev, ...toAdd]);
+      setDraftJson("");
+      alert(`Added ${toAdd.length} custom item(s) ✅`);
+    } catch (e) {
+      alert("Invalid JSON ❌");
+    }
+  }
+
+  function addFromForm() {
+    const entry = toCatalogItem(form);
+    // basic validation for fixed
+    if (entry.kind === "fixed" && (!entry.dateJST || !entry.allowedTimes || entry.allowedTimes.length === 0)) {
+      return alert("For fixed (red) items, include dateJST and at least one allowedTimes slot.");
+    }
+    setCustom((prev) => [...prev, entry]);
+    setForm({ name: "", city: "Tokyo", kind: "activity", dateJST: "", allowedTimes: [], timeJST: "", mapsUrl: "", siteUrl: "", instagramUrl: "", notes: "" });
+    alert("Custom item added ✅");
+  }
+
+  function removeCustom(id) {
+    setCustom((prev) => prev.filter((c) => c.id !== id));
+  }
+
+  // -------------------------------
+  // Lightweight dev sanity checks (not user-facing tests)
+  // -------------------------------
+  useEffect(() => {
+    // Warn if there are duplicate IDs in the base catalog
+    const ids = new Set();
+    const dups = [];
+    baseCatalog.forEach((c) => {
+      if (ids.has(c.id)) dups.push(c.id);
+      ids.add(c.id);
+    });
+    if (dups.length) {
+      // eslint-disable-next-line no-console
+      console.warn("Duplicate IDs in baseCatalog:", dups);
+    }
+  }, [baseCatalog]);
+
+  // Mini test suite for mapping/validation (trigger from Dev Tools button)
+  function runMapperTests() {
+    const cases = [
+      { in: { name: "Ichiran Shibuya", city: "Tokyo", kind: "restaurant", mapsUrl: "https://maps.google.com/?q=Ichiran+Shibuya", instagramUrl: "https://instagram.com/p/x" }, expect: { kind: "restaurant", flexible: true } },
+      { in: { name: "TeamLabs", city: "Tokyo", kind: "activity", mapsUrl: "https://maps.google.com/?q=teamLab+Planets+Tokyo" }, expect: { kind: "activity", flexible: true } },
+      { in: { name: "Concert Night", city: "Tokyo", kind: "fixed", dateJST: "Sun Nov 9, 2025", allowedTimes: ["Evening"], timeJST: "18:00 (JST)" }, expect: { kind: "fixed", flexible: false, allowedTimes: 1 } },
+      { in: { name: "Unnamed Link" }, expect: { kind: "activity", flexible: true, city: "Tokyo" } },
+      { in: { name: "Event TBD", kind: "fixed", dateJST: "Sun Nov 9, 2025" }, expect: { kind: "fixed", flexible: false, allowedTimes: 0 } },
+      { in: { name: "Fixed via snake", city: "Tokyo", kind: "fixed", dateJST: "Sun Nov 9, 2025", allowed_times: ["Morning","Afternoon"] }, expect: { kind: "fixed", flexible: false, allowedTimes: 2 } },
+      // New cases (Unicode names & dashes, ensure mapping is stable)
+      { in: { name: "Tōdai-ji", city: "Nara", kind: "activity" }, expect: { kind: "activity", flexible: true } },
+      { in: { name: "Night—Late", city: "Tokyo", kind: "fixed", dateJST: "Sun Nov 9, 2025", allowedTimes: ["Evening"] }, expect: { kind: "fixed", flexible: false, allowedTimes: 1 } },
+    ];
+    const results = [];
+    cases.forEach((c, i) => {
+      const x = toCatalogItem(c.in);
+      let pass = x.kind === c.expect.kind && x.flexible === c.expect.flexible;
+      if (c.expect.allowedTimes !== undefined) pass = pass && Array.isArray(x.allowedTimes) && x.allowedTimes.length === c.expect.allowedTimes;
+      if (c.expect.city) pass = pass && x.city === c.expect.city;
+      results.push({ i, pass, out: x });
+    });
+    // eslint-disable-next-line no-console
+    console.log("Mapper tests", results);
+    alert("Mapper tests complete — see console for details");
+  }
+
+  // -------------------------------
   // Render
   // -------------------------------
   return (
     <div className="flex h-screen">
       {/* Left column */}
-      <div className="w-1/3 max-w-[480px] p-4 border-r overflow-y-auto bg-slate-900 text-slate-100">
-        <div className="flex items-center gap-2 mb-3">
+      <div className="w-[400px] max-w-[560px] p-4 border-r overflow-y-auto bg-slate-900 text-slate-100 space-y-3">
+        {/* Header row */}
+        <div className="flex items-center gap-2">
           <h2 className="font-semibold">Filter by City</h2>
-
           <div className="ml-auto flex items-center gap-2">
-            {/* Save / Export / Reset */}
-            <button
-              className="text-xs rounded border border-slate-600 bg-slate-800 px-2 py-1"
-              onClick={() => {
-                const ok = saveState({ layout, locked, filter });
-                if (ok) alert("Saved locally ✅");
-                else alert("Save failed (localStorage) ❌");
-              }}
-              title="Manually save to this browser"
-            >
-              Save
-            </button>
-            <button
-              className="text-xs rounded border border-slate-600 bg-slate-800 px-2 py-1"
-              onClick={() => {
-                const blob = new Blob(
-                  [JSON.stringify({ layout, locked, filter }, null, 2)],
-                  { type: "application/json" }
-                );
-                const url = URL.createObjectURL(blob);
-                const a = document.createElement("a");
-                a.href = url;
-                a.download = "japan-trip-planner.json";
-                a.click();
-                URL.revokeObjectURL(url);
-              }}
-              title="Download your plan as JSON"
-            >
-              Export
-            </button>
-            <button
-              className="text-xs rounded border border-rose-600 bg-slate-800 px-2 py-1"
-              onClick={() => {
-                if (confirm("Clear saved plan in this browser?")) {
-                  localStorage.removeItem(STORAGE_KEY);
-                  alert("Saved plan cleared.");
-                }
-              }}
-              title="Clear saved data in this browser"
-            >
-              Reset
-            </button>
-
+            {/* Save / Export / Import / Reset */}
+            <button className="text-xs rounded border border-slate-600 bg-slate-800 px-2 py-1" onClick={() => { const ok = saveState({ layout, locked, filter, custom }); alert(ok ? "Saved locally ✅" : "Save failed (localStorage) ❌"); }} title="Manually save to this browser">Save</button>
+            <button className="text-xs rounded border border-slate-600 bg-slate-800 px-2 py-1" onClick={() => { const payload = { layout, locked, filter, custom }; const blob = new Blob([JSON.stringify(payload, null, 2)], { type: "application/json" }); const url = URL.createObjectURL(blob); const a = document.createElement("a"); a.href = url; a.download = "japan-trip-planner.json"; a.click(); URL.revokeObjectURL(url); }} title="Download your plan as JSON">Export</button>
+            <button className="text-xs rounded border border-slate-600 bg-slate-800 px-2 py-1" onClick={() => importRef.current?.click()} title="Load a previously exported JSON">Import</button>
+            <input ref={importRef} type="file" accept="application/json" className="hidden" onChange={(e) => { const file = e.target.files?.[0]; if (!file) return; const reader = new FileReader(); reader.onload = () => { try { const data = JSON.parse(String(reader.result || "{}")); if (data && typeof data === "object") { if (data.layout) setLayout(data.layout); if (typeof data.locked === "boolean") setLocked(data.locked); if (data.filter === null || typeof data.filter === "string") setFilter(data.filter); if (Array.isArray(data.custom)) setCustom(data.custom); saveState({ layout: data.layout ?? layout, locked: data.locked ?? locked, filter: data.filter ?? filter, custom: data.custom ?? custom }); alert("Imported ✅"); } else { alert("Invalid JSON ❌"); } } catch { alert("Invalid JSON ❌"); } }; reader.readAsText(file); e.target.value = ""; }} />
+            <button className="text-xs rounded border border-rose-600 bg-slate-800 px-2 py-1" onClick={() => { if (confirm("Clear saved plan in this browser?")) { localStorage.removeItem(STORAGE_KEY); localStorage.removeItem(CUSTOM_STORE_KEY); alert("Saved plan cleared."); } }} title="Clear saved data in this browser">Reset</button>
             {/* Lock toggle */}
-            <label className="text-xs inline-flex items-center gap-2">
-              <input
-                type="checkbox"
-                checked={locked}
-                onChange={(e) => setLocked(e.target.checked)}
-              />
-              <span
-                className={`px-2 py-0.5 rounded border ${
-                  locked
-                    ? "border-emerald-500 text-emerald-300"
-                    : "border-slate-600 text-slate-300"
-                }`}
-              >
-                {locked ? "Locked" : "Unlocked"}
-              </span>
-            </label>
+            <label className="text-xs inline-flex items-center gap-2"><input type="checkbox" checked={locked} onChange={(e) => setLocked(e.target.checked)} /><span className={`px-2 py-0.5 rounded border ${locked ? "border-emerald-500 text-emerald-300" : "border-slate-600 text-slate-300"}`}>{locked ? "Locked" : "Unlocked"}</span></label>
           </div>
         </div>
 
-        <div className="flex flex-wrap gap-2 mb-3">
-          {["Tokyo", "Kyoto", "Nagoya", "Osaka", "Nara"].map((city) => (
-            <button
-              key={city}
-              onClick={() => setFilter(city)}
-              className={`px-3 py-1 rounded border ${
-                filter === city
-                  ? "bg-slate-800 border-slate-500"
-                  : "bg-slate-950 border-slate-800 hover:border-slate-600"
-              }`}
-            >
-              {city}
-            </button>
+        {/* Filter buttons */}
+        <div className="flex flex-wrap gap-2">
+          {["Tokyo","Kyoto","Nagoya","Osaka","Nara"].map((city) => (
+            <button key={city} onClick={() => setFilter(city)} className={`px-3 py-1 rounded border ${filter === city ? "bg-slate-800 border-slate-500" : "bg-slate-950 border-slate-800 hover:border-slate-600"}`}>{city}</button>
           ))}
-          <button
-            onClick={() => setFilter(null)}
-            className="px-3 py-1 rounded border bg-slate-800 border-slate-600"
-          >
-            Clear
-          </button>
+          <button onClick={() => setFilter(null)} className="px-3 py-1 rounded border bg-slate-800 border-slate-600">Clear</button>
         </div>
 
         <div className="mb-2 text-xs opacity-80 flex gap-2 items-center flex-wrap">
-          <span className="inline-flex items-center gap-1">
-            <span className="inline-block h-3 w-3 rounded bg-red-500" /> fixed/scheduled
-          </span>
-          <span className="inline-flex items-center gap-1">
-            <span className="inline-block h-3 w-3 rounded bg-blue-500" /> flexible/anytime
-          </span>
+          <span className="inline-flex items-center gap-1"><span className="inline-block h-3 w-3 rounded bg-red-500" /> fixed/scheduled</span>
+          <span className="inline-flex items-center gap-1"><span className="inline-block h-3 w-3 rounded bg-blue-500" /> flexible/anytime</span>
+          <span className="inline-flex items-center gap-1"><span className="inline-block h-3 w-3 rounded bg-green-500" /> restaurants</span>
         </div>
 
-        <h3 className="font-semibold mb-2">Event Pool (drag into the grid →)</h3>
+        {/* Event Pool */}
+        <h3 className="font-semibold">Event Pool (drag into the grid →)</h3>
         <div className="space-y-2">
-          {pool.map((ev) => (
-            <Chip key={ev.id} ev={ev} />
-          ))}
-          {pool.length === 0 && (
-            <div className="text-xs text-slate-400">
-              No events (try another city or unlock/remove items from the grid)
+          {pool.map((ev) => (<Chip key={ev.id} ev={ev} />))}
+          {pool.length === 0 && (<div className="text-xs text-slate-400">No events (try another city or unlock/remove from the grid)</div>)}
+        </div>
+
+        {/* Custom Items */}
+        <div className="rounded-xl border border-slate-700 bg-slate-800/40 p-3 space-y-2 mt-4">
+          <h3 className="font-semibold">Custom Items (from chat or form)</h3>
+          <textarea
+            className="text-xs rounded border border-slate-600 bg-slate-900 px-2 py-1 w-full"
+            rows={4}
+            placeholder={`Paste JSON from chat (single object or array). Example\n{\n  "name": "Ichiran Ramen Shibuya",\n  "city": "Tokyo",\n  "kind": "restaurant",\n  "mapsUrl": "https://maps.google.com/?q=Ichiran+Shibuya"\n}`}
+            value={draftJson}
+            onChange={(e) => setDraftJson(e.target.value)}
+          />
+          <button className="text-xs rounded border border-slate-600 bg-slate-900 px-2 py-1" onClick={addFromJson}>Add from JSON</button>
+
+          <div className="grid grid-cols-2 gap-2 text-xs">
+            <input className="rounded border border-slate-600 bg-slate-900 px-2 py-1 col-span-2" placeholder="Name" value={form.name} onChange={(e) => setForm((p) => ({ ...p, name: e.target.value }))} />
+            <select className="rounded border border-slate-600 bg-slate-900 px-2 py-1" value={form.city} onChange={(e) => setForm((p) => ({ ...p, city: e.target.value }))}>
+              {["Tokyo","Kyoto","Osaka","Nara","Nagoya"].map((c) => (<option key={c} value={c}>{c}</option>))}
+            </select>
+            <select className="rounded border border-slate-600 bg-slate-900 px-2 py-1" value={form.kind} onChange={(e) => setForm((p) => ({ ...p, kind: e.target.value }))}>
+              <option value="activity">activity (blue)</option>
+              <option value="restaurant">restaurant (green)</option>
+              <option value="fixed">fixed (red)</option>
+            </select>
+            <input className="rounded border border-slate-600 bg-slate-900 px-2 py-1" placeholder="Date (e.g., Sun Nov 9, 2025)" value={form.dateJST} onChange={(e) => setForm((p) => ({ ...p, dateJST: e.target.value }))} />
+            <input className="rounded border border-slate-600 bg-slate-900 px-2 py-1" placeholder="Allowed Times (Morning,Afternoon,Evening)" value={(form.allowedTimes||[]).join(",")} onChange={(e) => setForm((p) => ({ ...p, allowedTimes: e.target.value.split(",").map(s=>s.trim()).filter(Boolean) }))} />
+            <input className="rounded border border-slate-600 bg-slate-900 px-2 py-1" placeholder="Time note (e.g., 18:00 JST)" value={form.timeJST} onChange={(e) => setForm((p) => ({ ...p, timeJST: e.target.value }))} />
+            <input className="rounded border border-slate-600 bg-slate-900 px-2 py-1 col-span-2" placeholder="Google Maps URL" value={form.mapsUrl} onChange={(e) => setForm((p) => ({ ...p, mapsUrl: e.target.value }))} />
+            <input className="rounded border border-slate-600 bg-slate-900 px-2 py-1 col-span-2" placeholder="Website URL" value={form.siteUrl} onChange={(e) => setForm((p) => ({ ...p, siteUrl: e.target.value }))} />
+            <input className="rounded border border-slate-600 bg-slate-900 px-2 py-1 col-span-2" placeholder="Instagram URL" value={form.instagramUrl} onChange={(e) => setForm((p) => ({ ...p, instagramUrl: e.target.value }))} />
+            <input className="rounded border border-slate-600 bg-slate-900 px-2 py-1 col-span-2" placeholder="Notes" value={form.notes} onChange={(e) => setForm((p) => ({ ...p, notes: e.target.value }))} />
+            <button className="text-xs rounded border border-slate-600 bg-slate-900 px-2 py-1 col-span-2" onClick={addFromForm}>Add from Form</button>
+          </div>
+
+          <div className="mt-2">
+            <h4 className="font-semibold text-xs mb-1">Your Custom Items</h4>
+            <div className="space-y-1">
+              {custom.length === 0 && <div className="text-xs text-slate-400">None yet</div>}
+              {custom.map((c) => (
+                <div key={c.id} className="text-xs flex items-center gap-2">
+                  <span className="truncate">{c.name} — {c.city}</span>
+                  <button className="ml-auto text-[11px] bg-black/25 hover:bg-black/40 rounded px-1" onClick={() => removeCustom(c.id)}>remove</button>
+                </div>
+              ))}
             </div>
-          )}
+          </div>
+
+          {/* Dev tools (hidden under a tiny button) */}
+          <details className="mt-2">
+            <summary className="text-xs cursor-pointer opacity-70">Dev tools</summary>
+            <button className="mt-2 text-xs rounded border border-slate-600 bg-slate-900 px-2 py-1" onClick={runMapperTests}>Run Mapper Tests</button>
+          </details>
         </div>
       </div>
 
@@ -496,30 +579,22 @@ export default function Planner() {
           <thead>
             <tr className="bg-slate-900/60">
               <th className="border border-slate-700 p-2 text-left">Date/Time Slot</th>
-              { [1,2,3].map((p) => (
+              {PRIORITIES.map((p) => (
                 <th key={p} className="border border-slate-700 p-2">Priority {p}</th>
-              )) }
+              ))}
             </tr>
           </thead>
           <tbody>
             {rows.map((slot, rIdx) => (
               <tr key={slot}>
-                <td className="border border-slate-700 p-2 font-semibold whitespace-nowrap">
-                  {slot}
-                </td>
-                {[1,2,3].map((p) => {
+                <td className="border border-slate-700 p-2 font-semibold whitespace-nowrap">{slot}</td>
+                {PRIORITIES.map((p) => {
                   const key = `${rIdx}-${p}`;
                   const items = (layout[key] || [])
-                    .map((id) => catalog.find((c) => c.id === id))
+                    .map((id) => fullCatalog.find((c) => c.id === id))
                     .filter(Boolean);
                   return (
-                    <DroppableCell
-                      key={key}
-                      items={items}
-                      locked={locked}
-                      onDrop={(dataJSON) => onDrop(rIdx, p, dataJSON)}
-                      onRemove={(idx) => onRemove(rIdx, p, idx)}
-                    />
+                    <DroppableCell key={key} items={items} locked={locked} onDrop={(dataJSON) => onDrop(rIdx, p, dataJSON)} onRemove={(idx) => onRemove(rIdx, p, idx)} />
                   );
                 })}
               </tr>
@@ -528,5 +603,8 @@ export default function Planner() {
         </table>
       </div>
     </div>
+  );
+}
+
   );
 }
